@@ -3655,7 +3655,7 @@ h('button', Object.assign({ class: 'themetog', type: 'button', role: 'switch', '
     const insertar = h('div', { class: 'rpane', 'data-pane': 'ins' }, h('div', { class: 'tools', id: 'tools' }));
     const pin = h('div', { class: 'rpin' },
       rgroup('Dibujo', rbtn('arrange', 'Organizar ▾', (ev) => { ev.stopPropagation(); arrangeMenu(ev.currentTarget); }, { title: 'Organizar objetos: ordenar, agrupar, alinear y distribuir' })),
-      rgroup('Publicar', rbtn('play', 'Vista previa', null, { id: 'previewBtn', title: 'Vista previa desde esta diapositiva' }), rbtn('check', 'Revisar', null, { id: 'reviewBtn', title: 'Revisar accesibilidad y errores del curso' }), rbtn('publish', 'Exportar SCORM', null, { id: 'exportBtn', cls: 'primary' })));
+      rgroup('Publicar', rbtn('play', 'Vista previa', null, { id: 'previewBtn', title: 'Vista previa desde esta diapositiva' }), rbtn('check', 'Revisar', null, { id: 'reviewBtn', title: 'Revisar accesibilidad y errores del curso' }), rbtn('doc', 'Exportar PDF', pdfDialog, { id: 'pdfBtn', title: 'PDF de repaso: una diapositiva por página, con hoja de soluciones opcional' }), rbtn('publish', 'Exportar SCORM', null, { id: 'exportBtn', cls: 'primary' })));
     const curso = h('div', { class: 'rpane', 'data-pane': 'course' }, ...cursoGroups());
     const ayuda = h('div', { class: 'rpane', 'data-pane': 'help' },
       rgroup('Actualizaciones', rbtn('refresh', 'Buscar actualizaciones', buscaActualizaciones, { title: 'Comprueba si hay una versión nueva del editor y la instala' }), h('div', { class: 'verbox', id: 'verBox' }, h('b', null, 'Versión'), h('span', { id: 'verNum' }, 'cargando…'))),
@@ -5736,6 +5736,257 @@ h('button', Object.assign({ class: 'themetog', type: 'button', role: 'switch', '
           soloOpciones ? h('button', { class: 'btn primary', type: 'button', onclick: () => back.remove() }, 'Listo') : h('button', { class: 'btn', type: 'button', onclick: () => back.remove() }, 'Cancelar'),
           soloOpciones ? null : h('button', { class: 'btn primary', type: 'button', onclick: () => { back.remove(); exportScorm((P.v || '2004') === '2004'); } }, 'Exportar'))));
     document.body.append(back); paint();
+  }
+  // ---------- Exportar PDF (repaso y vista general del curso) ----------
+  // Cada diapositiva se dibuja tal como se ve en el editor (copia con los estilos fijados → imagen SVG → lienzo → JPEG)
+  // y se monta un PDF sencillo sin librerías. Las capas, los vídeos y las animaciones no se reproducen: se ve la diapositiva base.
+  const PDFK = 'sua.pdf';
+  const PDF_DEF = { per: 1, solutions: false, banks: false, cover: false, quality: 'normal' };
+  let pdfOpts = Object.assign({}, PDF_DEF);
+  try { Object.assign(pdfOpts, JSON.parse(localStorage.getItem(PDFK) || '{}')); } catch (e) { /* sin almacenamiento */ }
+  let pdfBaseFrame = null; const pdfDefCache = {}, pdfDataCache = {};
+  function pdfDefaults(el) {
+    const key = el.namespaceURI + ':' + el.localName;
+    if (pdfDefCache[key]) return pdfDefCache[key];
+    if (!pdfBaseFrame) { pdfBaseFrame = document.createElement('iframe'); pdfBaseFrame.style.cssText = 'position:fixed;left:-9999px;top:0;width:10px;height:10px;border:0;visibility:hidden'; document.body.append(pdfBaseFrame); }
+    const d = pdfBaseFrame.contentDocument, e2 = d.createElementNS(el.namespaceURI, el.localName); d.body.append(e2);
+    const cs = pdfBaseFrame.contentWindow.getComputedStyle(e2), m = {};
+    for (let i = 0; i < cs.length; i++) m[cs[i]] = cs.getPropertyValue(cs[i]);
+    e2.remove(); return (pdfDefCache[key] = m);
+  }
+  const pdfBlobData = async (url) => {
+    if (pdfDataCache[url]) return pdfDataCache[url];
+    const b = await (await fetch(url)).blob();
+    return (pdfDataCache[url] = await new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(fr.result); fr.onerror = rej; fr.readAsDataURL(b); }));
+  };
+  function pdfClone(o, urls) {
+    if (o.nodeType === 3) return o.cloneNode();
+    if (o.nodeType !== 1 || o.localName === 'script' || o.localName === 'style') return null;
+    let c;
+    if (o.localName === 'canvas') { c = document.createElement('img'); try { c.setAttribute('src', o.toDataURL('image/png')); } catch (e) { /* lienzo vacío */ } }
+    else c = o.cloneNode(false);
+    if (o.localName === 'img' && /^blob:/.test(o.getAttribute('src') || '')) urls.add(o.getAttribute('src'));
+    const cs = getComputedStyle(o), def = pdfDefaults(o), parts = [];
+    for (let i = 0; i < cs.length; i++) {
+      const p = cs[i]; let v = cs.getPropertyValue(p);
+      if (v === def[p]) continue;
+      v.replace(/url\(["']?(blob:[^"')]+)["']?\)/g, (m, u) => { urls.add(u); return m; });
+      parts.push(p + ':' + v);
+    }
+    c.setAttribute('style', parts.join(';'));
+    o.childNodes.forEach((k) => { const kc = pdfClone(k, urls); if (kc) c.appendChild(kc); });
+    return c;
+  }
+  let pdfFontCss = null;
+  async function pdfFonts() {
+    if (window.__pdfFontCss != null) return window.__pdfFontCss;
+    if (pdfFontCss !== null) return pdfFontCss;
+    pdfFontCss = '';
+    try {
+      const link = document.querySelector('link[href*="fonts.googleapis.com"]'); if (!link) return pdfFontCss;
+      const css = await (await fetch(link.href)).text(), re = /\/\*\s*([a-z-]+)\s*\*\/\s*(@font-face\s*\{[^}]*\})/g; let m, out = '';
+      while ((m = re.exec(css))) {
+        if (m[1] !== 'latin') continue;
+        let face = m[2]; const u = /url\(([^)]+)\)/.exec(face);
+        if (u) face = face.replace(u[0], 'url(' + (await pdfBlobData(u[1].replace(/["']/g, ''))) + ')');
+        out += face + '\n';
+      }
+      pdfFontCss = out;
+    } catch (e) { pdfFontCss = ''; }
+    return pdfFontCss;
+  }
+  function pdfStage(sl) {
+    const W = course.width, H = course.height;
+    const inner = h('div', { class: 'stage', style: 'width:' + W + 'px;height:' + H + 'px;background:' + (sl.background || '#fff') + ';box-shadow:none' });
+    applyBg(inner.style, sl);
+    (sl.elements || []).forEach((e) => {
+      if (e.type === 'audio') return;
+      let n;
+      if (e.type === 'video') {
+        n = h('div', { class: 'el' }); styleNode(n, e); n.style.background = '#2b2b2b';
+        n.append(h('div', { style: 'position:absolute;left:50%;top:50%;width:0;height:0;border-style:solid;border-width:60px 0 60px 104px;border-color:transparent transparent transparent #fff;transform:translate(-35%,-50%)' }));
+      } else n = mkNode(e, false);
+      if (n) inner.append(n);
+    });
+    const m = mockSpecial(sl); if (m) { m.classList.remove('cel', 'qsel'); inner.append(m); }
+    return inner;
+  }
+  async function pdfSlideCanvas(sl, outW) {
+    const W = course.width, H = course.height, host = h('div', { style: 'position:fixed;left:-30000px;top:0;width:' + W + 'px;height:' + H + 'px;pointer-events:none' });
+    const inner = pdfStage(sl); host.append(inner); document.body.append(host);
+    let html;
+    try {
+      const urls = new Set(), root = pdfClone(inner, urls);
+      root.style.cssText += ';position:relative;left:0;top:0;margin:0;transform:none;box-shadow:none;border-radius:0';
+      root.setAttribute('xmlns', 'http://www.w3.org/1999/xhtml');
+      html = new XMLSerializer().serializeToString(root);
+      for (const u of urls) html = html.split(u).join(await pdfBlobData(u));
+    } finally { host.remove(); }
+    const fonts = await pdfFonts();
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="' + W + '" height="' + H + '"><style>' + fonts + '</style><foreignObject x="0" y="0" width="' + W + '" height="' + H + '">' + html + '</foreignObject></svg>';
+    const url = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+    try {
+      const img = new Image(); img.src = url; await img.decode();
+      const cv = document.createElement('canvas'), k = outW / W; cv.width = Math.round(outW); cv.height = Math.round(H * k);
+      const cx = cv.getContext('2d'); cx.fillStyle = '#fff'; cx.fillRect(0, 0, cv.width, cv.height);
+      cx.drawImage(img, 0, 0, cv.width, cv.height);
+      return cv;
+    } finally { /* nada que liberar */ }
+  }
+  const pdfJpeg = (cv, q) => new Promise((res, rej) => cv.toBlob((b) => (b ? b.arrayBuffer().then((a) => res(new Uint8Array(a))) : rej(new Error('No se pudo crear la imagen de la página.'))), 'image/jpeg', q));
+  function pdfBuild(pages, title) {
+    const enc = new TextEncoder(), chunks = [], offs = []; let len = 0;
+    const push = (x) => { const u = typeof x === 'string' ? enc.encode(x) : x; chunks.push(u); len += u.length; };
+    const num = (n) => String(Math.round(n * 100) / 100);
+    const hex16 = (s) => { let o = 'FEFF'; for (let i = 0; i < s.length; i++) o += s.charCodeAt(i).toString(16).padStart(4, '0'); return o; };
+    const obj = (n, body, stream) => { offs[n] = len; push(n + ' 0 obj\n' + body + (stream ? '\nstream\n' : '\n')); if (stream) { push(stream); push('\nendstream\n'); } push('endobj\n'); };
+    push('%PDF-1.4\n'); push(new Uint8Array([0x25, 0xE2, 0xE3, 0xCF, 0xD3, 0x0A]));
+    const N = pages.length, kids = pages.map((p, i) => (4 + i * 3) + ' 0 R').join(' ');
+    obj(1, '<< /Type /Catalog /Pages 2 0 R >>');
+    obj(2, '<< /Type /Pages /Kids [' + kids + '] /Count ' + N + ' >>');
+    obj(3, '<< /Title <' + hex16(title) + '> /Producer (SUAcademy Editor) >>');
+    pages.forEach((p, i) => {
+      const b = 4 + i * 3, content = 'q ' + num(p.w) + ' 0 0 ' + num(p.h) + ' 0 0 cm /Im0 Do Q';
+      obj(b, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ' + num(p.w) + ' ' + num(p.h) + '] /Resources << /XObject << /Im0 ' + (b + 2) + ' 0 R >> >> /Contents ' + (b + 1) + ' 0 R >>');
+      obj(b + 1, '<< /Length ' + content.length + ' >>', content);
+      obj(b + 2, '<< /Type /XObject /Subtype /Image /Width ' + p.iw + ' /Height ' + p.ih + ' /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ' + p.jpg.length + ' >>', p.jpg);
+    });
+    const total = 4 + N * 3, xr = len; let t = 'xref\n0 ' + total + '\n0000000000 65535 f \n';
+    for (let i = 1; i < total; i++) t += String(offs[i]).padStart(10, '0') + ' 00000 n \n';
+    push(t + 'trailer\n<< /Size ' + total + ' /Root 1 0 R /Info 3 0 R >>\nstartxref\n' + xr + '\n%%EOF\n');
+    return new Blob(chunks, { type: 'application/pdf' });
+  }
+  function pdfWrap(cx, text, maxW) {
+    const out = []; String(text || '').split('\n').forEach((para) => {
+      let line = ''; para.split(/\s+/).filter(Boolean).forEach((w) => { const t = line ? line + ' ' + w : w; if (cx.measureText(t).width > maxW && line) { out.push(line); line = w; } else line = t; });
+      out.push(line);
+    }); return out;
+  }
+  function pdfSolutionItems(slist) {
+    const out = [];
+    slist.forEach((sl, i) => {
+      const q = sl.question; if (!q || q.kind === 'free' || q.graded === false) return;
+      let ans = [];
+      if (q.kind === 'choice' || q.kind === 'multi') ans = (q.options || []).filter((o) => o.correct).map((o) => o.text);
+      else if (q.kind === 'text') ans = (q.answers || []).slice();
+      else if (q.kind === 'gaps' || q.kind === 'bank') ans = parseGaps(q.text).filter((sg) => sg.alts).map((sg) => sg.alts.join(' / '));
+      else if (q.kind === 'match') ans = (q.pairs || []).map((pr) => (pr.a || '') + '  →  ' + (pr.b || ''));
+      else return;
+      out.push({ n: i + 1, title: sl.title || '', prompt: q.kind === 'gaps' || q.kind === 'bank' ? (q.prompt ? q.prompt + ' ' : '') + String(q.text || '').replace(/\{([^}|]*)[^}]*\}/g, '____') : q.prompt, ans });
+    });
+    return out;
+  }
+  function pdfTextPages(W, H, k, draw) {   // devuelve lienzos de tamaño W×H (puntos) a escala k; draw(cx, nuevaPagina) escribe el contenido
+    const pages = []; let cv, cx;
+    const fresh = () => { cv = document.createElement('canvas'); cv.width = Math.round(W * k); cv.height = Math.round(H * k); cx = cv.getContext('2d'); cx.scale(k, k); cx.fillStyle = '#fff'; cx.fillRect(0, 0, W, H); pages.push(cv); return cx; };
+    draw(fresh(), fresh); return pages;
+  }
+  const PDF_FONT = '"Montserrat", "Segoe UI", Arial, sans-serif';
+  function pdfSolutionPages(items, W, H, k) {
+    const m = W * 0.07; let y;
+    return pdfTextPages(W, H, k, (cx0, fresh) => {
+      let cx = cx0; const head = () => { cx.fillStyle = '#E84039'; cx.font = '800 ' + Math.round(W * 0.03) + 'px ' + PDF_FONT; cx.textBaseline = 'alphabetic'; cx.fillText('Hoja de soluciones', m, m + W * 0.02); y = m + W * 0.06; };
+      head();
+      const fs = Math.round(W * 0.0175), lh = fs * 1.4;
+      const need = (h0) => { if (y + h0 > H - m) { cx = fresh(); head(); } };
+      if (!items.length) { cx.fillStyle = '#555'; cx.font = '500 ' + fs + 'px ' + PDF_FONT; cx.fillText('Este curso no tiene preguntas con respuesta correcta.', m, y); return; }
+      items.forEach((it) => {
+        cx.font = '700 ' + fs + 'px ' + PDF_FONT; const pl = pdfWrap(cx, it.prompt || '(sin enunciado)', W - 2 * m);
+        cx.font = '500 ' + fs + 'px ' + PDF_FONT; const al = it.ans.map((a) => pdfWrap(cx, a, W - 2 * m - fs * 1.6));
+        need(lh * (1 + pl.length + al.reduce((s, l) => s + l.length, 0)) + lh);
+        cx.fillStyle = '#888'; cx.font = '600 ' + Math.round(fs * 0.8) + 'px ' + PDF_FONT; cx.fillText('Diapositiva ' + it.n + (it.title ? ' · ' + it.title : ''), m, y); y += lh;
+        cx.fillStyle = '#222'; cx.font = '700 ' + fs + 'px ' + PDF_FONT; pl.forEach((l) => { cx.fillText(l, m, y); y += lh; });
+        al.forEach((lines) => {
+          cx.strokeStyle = '#2E7D32'; cx.lineWidth = fs * 0.14; cx.lineCap = 'round'; cx.lineJoin = 'round';
+          cx.beginPath(); cx.moveTo(m, y - fs * 0.35); cx.lineTo(m + fs * 0.32, y - fs * 0.05); cx.lineTo(m + fs * 0.85, y - fs * 0.75); cx.stroke();
+          cx.fillStyle = '#2E7D32'; cx.font = '600 ' + fs + 'px ' + PDF_FONT; lines.forEach((l) => { cx.fillText(l, m + fs * 1.6, y); y += lh; });
+        });
+        y += lh * 0.7;
+      });
+    });
+  }
+  function pdfCoverPage(W, H, k, n) {
+    return pdfTextPages(W, H, k, (cx) => {
+      cx.fillStyle = '#E84039'; cx.fillRect(0, 0, W * 0.025, H);
+      cx.fillStyle = '#222'; cx.textBaseline = 'alphabetic'; cx.font = '800 ' + Math.round(W * 0.05) + 'px ' + PDF_FONT;
+      pdfWrap(cx, course.title || 'Curso', W * 0.8).forEach((l, i) => cx.fillText(l, W * 0.08, H * 0.42 + i * W * 0.06));
+      cx.fillStyle = '#666'; cx.font = '500 ' + Math.round(W * 0.02) + 'px ' + PDF_FONT;
+      cx.fillText(n + (n === 1 ? ' diapositiva' : ' diapositivas') + ' · ' + new Date().toLocaleDateString('es-ES', { year: 'numeric', month: 'long', day: 'numeric' }), W * 0.08, H * 0.7);
+    })[0];
+  }
+  async function pdfGenerate(o, progress) {
+    o = Object.assign({}, PDF_DEF, o || {});
+    const slist = course.scenes.filter((sc) => o.banks || !isBank(sc)).reduce((a, sc) => a.concat(sc.slides || []), []);
+    if (!slist.length) throw new Error('El curso no tiene diapositivas.');
+    const W = course.width, H = course.height, hi = o.quality === 'high', q = hi ? 0.92 : 0.85, per = Number(o.per) || 1;
+    const A4W = 842, A4H = 595, pages = [], total = slist.length + (o.solutions ? 1 : 0) + (o.cover ? 1 : 0);
+    let done = 0; const tick = () => { done++; if (progress && progress(done, total) === false) throw new Error('cancelado'); };
+    const add = async (cv, w, hh) => { pages.push({ w, h: hh, iw: cv.width, ih: cv.height, jpg: await pdfJpeg(cv, q) }); };
+    const pw = per === 1 ? W : A4W, ph = per === 1 ? H : A4H, k = (hi ? 2 : 1.4) * (per === 1 ? (hi ? 1 : 1) : 2);
+    if (o.cover) { await add(pdfCoverPage(pw, ph, per === 1 ? (hi ? 1 : 0.75) : k, slist.length), pw, ph); tick(); }
+    if (per === 1) {
+      const px = hi ? W * 1.5 : W;
+      for (let i = 0; i < slist.length; i++) { const cv = await pdfSlideCanvas(slist[i], px); await add(cv, W, H); tick(); }
+    } else {
+      const cols = per <= 2 ? 1 : per <= 4 ? 2 : 3, rows = Math.ceil(per / cols), mg = 36, gap = 18, cap = 18;
+      const cw = (A4W - 2 * mg - (cols - 1) * gap) / cols, chh = cw * H / W, rowH = chh + cap + gap;
+      const sc = (hi ? 2 : 1.4);
+      let page = null, cx = null;
+      for (let i = 0; i < slist.length; i++) {
+        const slot = i % per;
+        if (slot === 0) { if (page) await add(page, A4W, A4H); page = document.createElement('canvas'); page.width = Math.round(A4W * sc); page.height = Math.round(A4H * sc); cx = page.getContext('2d'); cx.scale(sc, sc); cx.fillStyle = '#fff'; cx.fillRect(0, 0, A4W, A4H); }
+        const col = slot % cols, row = Math.floor(slot / cols), x = mg + col * (cw + gap), y = mg + row * rowH;
+        const th = await pdfSlideCanvas(slist[i], Math.round(cw * sc));
+        cx.drawImage(th, x, y, cw, chh); cx.strokeStyle = '#ccc'; cx.lineWidth = 0.6; cx.strokeRect(x, y, cw, chh);
+        cx.fillStyle = '#444'; cx.font = '600 ' + (per > 4 ? 8 : 10) + 'px ' + PDF_FONT; cx.textBaseline = 'alphabetic';
+        let cap1 = (i + 1) + '. ' + (slist[i].title || ''); while (cap1.length > 3 && cx.measureText(cap1).width > cw) cap1 = cap1.slice(0, -2) + '…';
+        cx.fillText(cap1, x, y + chh + 12);
+        tick();
+      }
+      if (page) await add(page, A4W, A4H);
+    }
+    if (o.solutions) {
+      const sw = pw, sh = ph, kk = per === 1 ? (hi ? 1.5 : 1) : 2;
+      for (const cv of pdfSolutionPages(pdfSolutionItems(slist), sw, sh, kk)) await add(cv, sw, sh);
+      tick();
+    }
+    return pdfBuild(pages, course.title || 'Curso');
+  }
+  window.__pdfExport = (o) => pdfGenerate(o);
+  function pdfDialog() {
+    if (document.querySelector('.dlgback')) return;
+    const O = pdfOpts, save = () => { try { localStorage.setItem(PDFK, JSON.stringify(O)); } catch (e) { /* sin almacenamiento */ } };
+    const row = (label, ctl, hint) => h('label', { class: 'pdrow' }, h('span', null, label), ctl, hint ? h('small', null, hint) : null);
+    const chk = (key, label, hint) => h('label', { class: 'pdrow' }, h('span', null, label), h('input', { type: 'checkbox', style: 'justify-self:start', checked: O[key] ? true : null, onchange: (ev) => { O[key] = ev.target.checked; save(); } }), hint ? h('small', null, hint) : null);
+    const nSl = course.scenes.filter((sc) => !isBank(sc)).reduce((s, sc) => s + (sc.slides || []).length, 0);
+    const status = h('div', { class: 'pdwarn', style: 'display:none' });
+    let cancel = false, busy = false;
+    const go = h('button', { class: 'btn primary', type: 'button' }, 'Exportar PDF');
+    const cancelBtn = h('button', { class: 'btn', type: 'button', onclick: () => { if (busy) { cancel = true; } else back.remove(); } }, 'Cancelar');
+    const back = h('div', { class: 'dlgback', onclick: (ev) => { if (ev.target === back && !busy) back.remove(); } },
+      h('div', { class: 'dlg pub', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Exportar PDF' },
+        h('h3', null, 'Exportar PDF'),
+        h('div', { class: 'pdbody' },
+          h('p', { class: 'hint', style: 'margin:0 0 6px' }, 'Un PDF para repasar el curso entero de un vistazo. Cada diapositiva sale como se ve en el editor, en el orden del curso (' + nSl + ' en total). No lleva vídeo, animaciones ni capas.'),
+          h('h4', null, 'Diseño'),
+          row('Diapositivas por página', h('select', { onchange: (ev) => { O.per = Number(ev.target.value); save(); } }, [[1, '1 (horizontal, como la pantalla)'], [2, '2 en miniatura'], [4, '4 en miniatura'], [6, '6 en miniatura'], [9, '9 en miniatura']].map((x) => h('option', { value: x[0], selected: Number(O.per) === x[0] ? true : null }, x[1])))),
+          row('Calidad', h('select', { onchange: (ev) => { O.quality = ev.target.value; save(); } }, [['normal', 'Normal (archivo más ligero)'], ['high', 'Alta (más nítida, pesa más)']].map((x) => h('option', { value: x[0], selected: O.quality === x[0] ? true : null }, x[1])))),
+          h('h4', null, 'Añadir'),
+          chk('solutions', 'Hoja de soluciones al final', 'Las preguntas con su respuesta correcta.'),
+          chk('cover', 'Portada', 'Una página inicial con el título del curso.'),
+          chk('banks', 'Bancos de preguntas', 'Incluye también las preguntas de los bancos, en el orden del proyecto.'),
+          status),
+        h('div', { class: 'dlgbtns' }, cancelBtn, go)));
+    go.onclick = async () => {
+      busy = true; cancel = false; go.disabled = true; cancelBtn.textContent = 'Parar'; status.style.display = ''; status.textContent = 'Preparando…';
+      const missing = checkMedia(); if (missing.length) status.textContent = 'Aviso: faltan archivos (' + missing.map(mediaName).join(', ') + '); esas imágenes saldrán vacías.';
+      try {
+        const blob = await pdfGenerate(O, (n, t) => { status.textContent = 'Página ' + n + ' de ' + t + '…'; return !cancel; });
+        busy = false; back.remove();
+        await saveFile(slug(course.title) + '.pdf', blob);
+      } catch (err) { busy = false; if (err && err.message === 'cancelado') { back.remove(); toast('Exportación cancelada.'); } else { go.disabled = false; cancelBtn.textContent = 'Cancelar'; status.textContent = ''; toast('No se pudo crear el PDF: ' + (err && err.message || err), true); } }
+    };
+    document.body.append(back);
   }
   async function saveProject(como) {
     if (!window.JSZip) { toast('No se ha podido cargar la librería de zip.', true); return false; }
